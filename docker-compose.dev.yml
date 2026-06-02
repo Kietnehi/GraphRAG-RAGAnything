@@ -1,0 +1,140 @@
+version: '3.8'
+
+services:
+  # 1. Graph Database Service
+  neo4j:
+    image: neo4j:5.18.0
+    container_name: graphrag-neo4j
+    ports:
+      - "7474:7474" # HTTP Browser
+      - "7687:7687" # Bolt protocol
+    environment:
+      - NEO4J_AUTH=${NEO4J_USERNAME}/${NEO4J_PASSWORD}
+      - NEO4J_PLUGINS=["apoc"]
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+    networks:
+      - graphrag-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:7474/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 2. LLM Orchestrator Service
+  llm-service:
+    build:
+      context: ./llm-service
+      dockerfile: Dockerfile.dev
+    container_name: graphrag-llm-service
+    ports:
+      - "8003:8003"
+    env_file:
+      - .env
+    volumes:
+      - ./llm-service:/app
+    networks:
+      - graphrag-net
+
+  # 3. Speech-to-Text Transcription Service
+  speech-service:
+    build:
+      context: ./speech-service
+      dockerfile: Dockerfile.dev
+    container_name: graphrag-speech-service
+    ports:
+      - "8004:8004"
+    env_file:
+      - .env
+    volumes:
+      - ./speech-service:/app
+    networks:
+      - graphrag-net
+
+  # 4. Multimodal Processing & KG Ingestion Service
+  ingestion-service:
+    build:
+      context: ./ingestion-service
+      dockerfile: Dockerfile.dev
+    container_name: graphrag-ingestion-service
+    ports:
+      - "8001:8001"
+    env_file:
+      - .env
+    volumes:
+      - ./ingestion-service:/app
+      - ./uploads:/app/uploads
+    networks:
+      - graphrag-net
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      llm-service:
+        condition: service_started
+      speech-service:
+        condition: service_started
+
+  # 5. Graph + Vector Hybrid Retrieval Service
+  retrieval-service:
+    build:
+      context: ./retrieval-service
+      dockerfile: Dockerfile.dev
+    container_name: graphrag-retrieval-service
+    ports:
+      - "8002:8002"
+    env_file:
+      - .env
+    volumes:
+      - ./retrieval-service:/app
+    networks:
+      - graphrag-net
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      llm-service:
+        condition: service_started
+
+  # 6. Unified API Gateway
+  api-gateway:
+    build:
+      context: ./api-gateway
+      dockerfile: Dockerfile.dev
+    container_name: graphrag-api-gateway
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./api-gateway:/app
+    networks:
+      - graphrag-net
+    depends_on:
+      - ingestion-service
+      - retrieval-service
+      - llm-service
+      - speech-service
+
+  # 7. Next.js App Router Client
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    container_name: graphrag-frontend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules # Avoid host node_modules override
+    networks:
+      - graphrag-net
+    depends_on:
+      - api-gateway
+
+volumes:
+  neo4j_data:
+  neo4j_logs:
+
+networks:
+  graphrag-net:
+    driver: bridge
