@@ -112,6 +112,17 @@ async def upload_file(
             logger.error(f"Error forwarding file: {str(e)}")
             raise HTTPException(status_code=500, detail=f"Ingestion Service failed: {str(e)}")
 
+@app.get("/ingest/{doc_id}/status")
+async def get_ingest_status(doc_id: str):
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        try:
+            resp = await client.get(f"{INGESTION_SERVICE_URL}/ingest/{doc_id}/status")
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            logger.error(f"Error proxying ingestion status request for {doc_id}: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Ingestion status lookup failed: {str(e)}")
+
 @app.post("/transcribe")
 async def transcribe_file(
     file: UploadFile = File(...),

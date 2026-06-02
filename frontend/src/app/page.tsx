@@ -119,7 +119,16 @@ export default function ChatbotApp() {
           status: "completed",
           message: "Active node structure."
         }))
-        setFiles(mappedFiles)
+        setFiles(prev => {
+          const currentById = new Map(prev.map(file => [file.id, file]))
+          return mappedFiles.map(file => {
+            const current = currentById.get(file.id)
+            if (current?.status === "processing" || current?.status === "failed") {
+              return current
+            }
+            return file
+          })
+        })
         setSelectedDocIds(prev => {
           // If no previous selection, select all. Otherwise preserve valid ones.
           if (prev.length === 0) {
@@ -133,9 +142,64 @@ export default function ChatbotApp() {
     }
   }
 
+  const fetchIngestStatus = async (docId: string) => {
+    const resp = await fetch(`http://localhost:8000/ingest/${docId}/status`)
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch ingest status for ${docId}`)
+    }
+    return resp.json()
+  }
+
   useEffect(() => {
     fetchDocuments()
   }, [])
+
+  useEffect(() => {
+    const processingFiles = files.filter(file => file.status === "processing" && file.id)
+    if (!processingFiles.length) return
+
+    const pollStatuses = async () => {
+      const updates = await Promise.allSettled(
+        processingFiles.map(async file => ({
+          id: file.id,
+          ...(await fetchIngestStatus(file.id))
+        }))
+      )
+
+      let shouldRefreshDocuments = false
+
+      setFiles(prev =>
+        prev.map(file => {
+          const update = updates.find(
+            result => result.status === "fulfilled" && result.value.id === file.id
+          )
+          if (!update || update.status !== "fulfilled") {
+            return file
+          }
+
+          const nextStatus = update.value.status as IngestedFile["status"]
+          if (nextStatus === "completed") {
+            shouldRefreshDocuments = true
+          }
+
+          return {
+            ...file,
+            id: update.value.document_id || file.id,
+            status: nextStatus,
+            message: update.value.message || file.message
+          }
+        })
+      )
+
+      if (shouldRefreshDocuments) {
+        fetchDocuments()
+      }
+    }
+
+    pollStatuses()
+    const intervalId = setInterval(pollStatuses, 3000)
+    return () => clearInterval(intervalId)
+  }, [files])
 
   // Live Graph Synchronization based on selected files
   useEffect(() => {
@@ -610,18 +674,7 @@ export default function ChatbotApp() {
         setSelectedDocIds(prev => [...new Set([...prev, data.document_id])])
       }
 
-      // Master UX: Schedule a 35s timer to transition the file to 'completed' 
-      // reflecting the active backend LLM/Docling graph processing logs!
-      setTimeout(() => {
-        setFiles(prev => prev.map(f => f.id === fileId || f.id === data.document_id ? {
-          ...f,
-          status: "completed",
-          message: "Successfully synchronized structural Knowledge Graph in Neo4j!"
-        } : f))
-        fetchDocuments() // Sync up with database
-      }, 35000)
-
-      setUploadStatus("Success! Knowledge Graph building in progress.")
+      setUploadStatus("File uploaded. Background ingestion is running.")
       setTimeout(() => setUploadStatus(""), 3000)
 
 

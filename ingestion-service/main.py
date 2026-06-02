@@ -41,6 +41,7 @@ LLM_SERVICE_URL = os.getenv("LLM_SERVICE_URL", "http://llm-service:8003")
 SPEECH_SERVICE_URL = os.getenv("SPEECH_SERVICE_URL", "http://speech-service:8004")
 
 neo4j_client = Neo4jClient()
+ingestion_jobs: Dict[str, Dict[str, Any]] = {}
 
 @app.on_event("startup")
 def startup():
@@ -61,6 +62,11 @@ def health():
 
 def get_file_hash(content: bytes) -> str:
     return hashlib.md5(content).hexdigest()
+
+def update_ingestion_job(doc_id: str, **fields: Any) -> None:
+    current = ingestion_jobs.get(doc_id, {}).copy()
+    current.update(fields)
+    ingestion_jobs[doc_id] = current
 
 # LLM Completer wrapper for RAG-Anything library
 async def rag_llm_model_func(prompt, system_prompt=None, history_messages=[], **kwargs):
@@ -138,6 +144,12 @@ async def extract_graph_from_chunk(text: str) -> Dict[str, Any]:
 
 async def process_file_ingestion(file_path: str, filename: str, doc_type: str, doc_id: str, embedding_model: str):
     logger.info(f"RAG-Anything Ingestion starting for: {filename} ({doc_type}) using {embedding_model}")
+    update_ingestion_job(
+        doc_id,
+        status="processing",
+        stage="parsing",
+        message="Parsing document content..."
+    )
     
     text_content = ""
     modalities = []
@@ -246,6 +258,12 @@ async def process_file_ingestion(file_path: str, filename: str, doc_type: str, d
             text_content = f"Parsed document content of {filename}."
 
         # Step 3. Chunking & Mapping the parsed outputs to Neo4j Graph
+        update_ingestion_job(
+            doc_id,
+            status="processing",
+            stage="graph_sync",
+            message="Syncing chunks, embeddings, and graph data to Neo4j..."
+        )
         chunk_size = 1000
         chunk_overlap = 200
         chunks = []
@@ -328,11 +346,23 @@ async def process_file_ingestion(file_path: str, filename: str, doc_type: str, d
                     logger.error(f"Neo4j relationship save error: {str(e)}")
 
         logger.info(f"RAG-Anything ingestion and Neo4j graph mapping complete for {filename}!")
+        update_ingestion_job(
+            doc_id,
+            status="completed",
+            stage="completed",
+            message="Successfully synchronized structural Knowledge Graph in Neo4j."
+        )
 
     except Exception as err:
         logger.error(f"Error during RAG-Anything pipeline execution: {str(err)}")
         import traceback
         logger.error(traceback.format_exc())
+        update_ingestion_job(
+            doc_id,
+            status="failed",
+            stage="failed",
+            message=f"Ingestion failed: {str(err)}"
+        )
 
 @app.post("/ingest")
 async def ingest_file(
@@ -352,6 +382,15 @@ async def ingest_file(
             buffer.write(content)
 
         doc_id = file_hash
+        update_ingestion_job(
+            doc_id,
+            document_id=doc_id,
+            filename=filename,
+            type=file_ext,
+            status="processing",
+            stage="queued",
+            message="File received. Queued for background ingestion."
+        )
 
         background_tasks.add_task(
             process_file_ingestion,
@@ -374,6 +413,13 @@ async def ingest_file(
     except Exception as e:
         logger.error(f"Ingestion API error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Ingestion Error: {str(e)}")
+
+@app.get("/ingest/{doc_id}/status")
+async def get_ingest_status(doc_id: str):
+    job = ingestion_jobs.get(doc_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"No ingestion job found for document {doc_id}")
+    return job
 
 if __name__ == "__main__":
     import uvicorn
