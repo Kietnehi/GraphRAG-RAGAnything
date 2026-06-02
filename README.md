@@ -345,6 +345,14 @@ LIMIT 100
 
 </div>
 
+<div align="center">
+
+<img src="image/frontend.png" alt="GraphRAG chatbot web interface" width="900" />
+
+<p><i>GraphRAG chatbot web interface.</i></p>
+
+</div>
+
 ## 7. References
 
 | Item | Link |
