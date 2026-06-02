@@ -34,6 +34,7 @@ app.add_middleware(
 
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "./uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+DEFAULT_RAG_PARSER = os.getenv("RAG_PARSER", "mineru")
 
 # Service URLs
 LLM_SERVICE_URL = os.getenv("LLM_SERVICE_URL", "http://llm-service:8003")
@@ -83,24 +84,6 @@ async def rag_vision_model_func(prompt, system_prompt=None, history_messages=[],
     # Pass along to our LLM completion service
     return await rag_llm_model_func(prompt, system_prompt)
 
-# Embedding wrapper for RAG-Anything library (text-embedding-3-large)
-async def rag_embed_func(texts: List[str]) -> List[List[float]]:
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        try:
-            resp = await client.post(f"{LLM_SERVICE_URL}/embed", json={
-                "texts": texts,
-                "model": os.getenv("DEFAULT_EMBEDDING_MODEL", "openai/text-embedding-3-large")
-            })
-            resp.raise_for_status()
-            return resp.json()["embeddings"]
-        except Exception as e:
-            logger.error(f"RAG-Anything Embed callback failed: {str(e)}")
-            # Fallback mock embeddings
-            return [[0.0] * 3072 for _ in texts]
-
-async def get_embedding(text: str) -> List[float]:
-    embeddings = await rag_embed_func([text])
-    return embeddings[0]
 
 async def extract_graph_from_chunk(text: str) -> Dict[str, Any]:
     prompt = f"""
@@ -153,16 +136,35 @@ async def extract_graph_from_chunk(text: str) -> Dict[str, Any]:
             logger.error(f"Failed to extract graph from chunk: {str(e)}")
             return {"entities": [], "relationships": []}
 
-async def process_file_ingestion(file_path: str, filename: str, doc_type: str, doc_id: str):
-    logger.info(f"RAG-Anything Ingestion starting for: {filename} ({doc_type})")
+async def process_file_ingestion(file_path: str, filename: str, doc_type: str, doc_id: str, embedding_model: str):
+    logger.info(f"RAG-Anything Ingestion starting for: {filename} ({doc_type}) using {embedding_model}")
     
     text_content = ""
     modalities = []
 
+    # Embedding wrapper for RAG-Anything library dynamically configured per request
+    async def rag_embed_func(texts: List[str]) -> List[List[float]]:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            try:
+                resp = await client.post(f"{LLM_SERVICE_URL}/embed", json={
+                    "texts": texts,
+                    "model": embedding_model
+                })
+                resp.raise_for_status()
+                return resp.json()["embeddings"]
+            except Exception as e:
+                logger.error(f"RAG-Anything Embed callback failed: {str(e)}")
+                # Fallback mock embeddings
+                return [[0.0] * 3072 for _ in texts]
+
+    async def get_embedding(text: str) -> List[float]:
+        embeddings = await rag_embed_func([text])
+        return embeddings[0]
+
     # Initialize RAG-Anything Configuration
     rag_config = RAGAnythingConfig(
         working_dir="./rag_storage",
-        parser="docling", # Select stable multi-format docling parser
+        parser=DEFAULT_RAG_PARSER,
         parse_method="auto",
         enable_image_processing=True,
         enable_table_processing=True,
@@ -335,7 +337,8 @@ async def process_file_ingestion(file_path: str, filename: str, doc_type: str, d
 @app.post("/ingest")
 async def ingest_file(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    embedding_model: str = Form(default="openai/text-embedding-3-large")
 ):
     try:
         content = await file.read()
@@ -355,7 +358,8 @@ async def ingest_file(
             file_path=file_path,
             filename=filename,
             doc_type=file_ext,
-            doc_id=doc_id
+            doc_id=doc_id,
+            embedding_model=embedding_model
         )
 
         return {

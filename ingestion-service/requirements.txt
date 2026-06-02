@@ -6,8 +6,4 @@ python-multipart==0.0.9
 httpx==0.27.0
 pypdf>=5.6.0,<6.0.0
 python-docx==1.1.0
-lightrag-hku
-huggingface_hub
-tqdm
-mineru[core]
-
+raganything[all]

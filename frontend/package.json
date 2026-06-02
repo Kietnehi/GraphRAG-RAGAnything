@@ -18,7 +18,8 @@
     "react-markdown": "^8.0.7",
     "remark-gfm": "^3.0.1",
     "remark-math": "^5.1.1",
-    "rehype-katex": "^6.0.3"
+    "rehype-katex": "^6.0.3",
+    "katex": "^0.16.11"
   },
   "devDependencies": {
     "typescript": "^5.4.3",

@@ -37,6 +37,10 @@ class ChatRequest(BaseModel):
     top_k: int = Field(default=5)
     temperature: float = Field(default=0.7)
     max_tokens: int = Field(default=1024)
+    document_ids: Optional[List[str]] = Field(default=None)
+
+class GraphRequest(BaseModel):
+    document_ids: Optional[List[str]] = Field(default=None)
 
 @app.get("/health")
 async def health():
@@ -91,13 +95,17 @@ async def get_models():
             raise HTTPException(status_code=500, detail=f"LLM Service offline: {str(e)}")
 
 @app.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
+async def upload_file(
+    file: UploadFile = File(...),
+    embedding_model: str = Form(default="openai/text-embedding-3-large")
+):
     async with httpx.AsyncClient(timeout=300.0) as client:
         try:
-            # Forward uploaded file to Ingestion Service
+            # Forward uploaded file and selected embedding model to Ingestion Service
             file_content = await file.read()
             files = {"file": (file.filename, file_content, file.content_type)}
-            resp = await client.post(f"{INGESTION_SERVICE_URL}/ingest", files=files)
+            data = {"embedding_model": embedding_model}
+            resp = await client.post(f"{INGESTION_SERVICE_URL}/ingest", files=files, data=data)
             resp.raise_for_status()
             return resp.json()
         except Exception as e:
@@ -126,14 +134,15 @@ async def transcribe_file(
 async def chat(req: ChatRequest):
     try:
         # 1. Fetch Multimodal GraphRAG context
-        logger.info(f"Gateway requesting retrieval context for query: '{req.query}'")
+        logger.info(f"Gateway requesting retrieval context for query: '{req.query}', document_ids={req.document_ids}")
         async with httpx.AsyncClient(timeout=45.0) as client:
             retrieval_resp = await client.post(
                 f"{RETRIEVAL_SERVICE_URL}/retrieve",
                 json={
                     "query": req.query,
                     "top_k": req.top_k,
-                    "embedding_model": req.embedding_model
+                    "embedding_model": req.embedding_model,
+                    "document_ids": req.document_ids
                 }
             )
             retrieval_resp.raise_for_status()
@@ -185,6 +194,39 @@ If the retrieved chunks don't contain enough details, answer based on your overa
     except Exception as e:
         logger.error(f"Chat execution failed: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Chat execution failed: {str(e)}")
+
+@app.get("/documents")
+async def list_documents():
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        try:
+            resp = await client.get(f"{RETRIEVAL_SERVICE_URL}/documents")
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            logger.error(f"Error proxying list documents request: {str(e)}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/documents/{doc_id}")
+async def delete_document(doc_id: str):
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        try:
+            resp = await client.delete(f"{RETRIEVAL_SERVICE_URL}/documents/{doc_id}")
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            logger.error(f"Error proxying delete document request: {str(e)}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/graph")
+async def get_graph(req: GraphRequest):
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        try:
+            resp = await client.post(f"{RETRIEVAL_SERVICE_URL}/graph", json={"document_ids": req.document_ids})
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as e:
+            logger.error(f"Error proxying get graph request: {str(e)}")
+            raise HTTPException(status_code=500, detail=str(e))
 
 if __name__ == "__main__":
     import uvicorn

@@ -34,6 +34,10 @@ class RetrieveRequest(BaseModel):
     query: str
     top_k: int = Field(default=5, ge=1, le=20)
     embedding_model: str = Field(default="openai/text-embedding-3-large")
+    document_ids: Optional[List[str]] = Field(default=None)
+
+class GraphRequest(BaseModel):
+    document_ids: Optional[List[str]] = Field(default=None)
 
 class RetrieveResponse(BaseModel):
     fused_context: str
@@ -56,20 +60,32 @@ class Neo4jSearcher:
         if self.driver:
             self.driver.close()
 
-    def vector_search(self, query_embedding: List[float], top_k: int) -> List[Dict[str, Any]]:
+    def vector_search(self, query_embedding: List[float], top_k: int, document_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         if not self.driver:
             return []
         
-        # Cypher vector search
-        query = """
-        CALL db.index.vector.queryNodes('chunk_embeddings', $top_k, $query_embedding)
-        YIELD node, score
-        RETURN node.id AS id, node.text AS text, score
-        """
+        # Cypher vector search with optional document filter
+        if document_ids:
+            query = """
+            CALL db.index.vector.queryNodes('chunk_embeddings', $top_k, $query_embedding)
+            YIELD node, score
+            MATCH (d:Document)-[:HAS_CHUNK]->(node)
+            WHERE d.id IN $document_ids
+            RETURN node.id AS id, node.text AS text, score
+            """
+            params = {"top_k": top_k, "query_embedding": query_embedding, "document_ids": document_ids}
+        else:
+            query = """
+            CALL db.index.vector.queryNodes('chunk_embeddings', $top_k, $query_embedding)
+            YIELD node, score
+            RETURN node.id AS id, node.text AS text, score
+            """
+            params = {"top_k": top_k, "query_embedding": query_embedding}
+            
         chunks = []
         with self.driver.session() as session:
             try:
-                result = session.run(query, top_k=top_k, query_embedding=query_embedding)
+                result = session.run(query, **params)
                 for record in result:
                     chunks.append({
                         "id": record["id"],
@@ -151,6 +167,140 @@ class Neo4jSearcher:
                 logger.error(f"Neo4j modality retrieval failed: {str(e)}")
         return modalities
 
+    def list_documents(self) -> List[Dict[str, Any]]:
+        if not self.driver:
+            return []
+        query = """
+        MATCH (d:Document)
+        RETURN d.id AS id, d.name AS name, d.type AS type, d.path AS path, d.createdAt AS createdAt
+        ORDER BY d.createdAt DESC
+        """
+        documents = []
+        with self.driver.session() as session:
+            try:
+                result = session.run(query)
+                for record in result:
+                    documents.append({
+                        "id": record["id"],
+                        "name": record["name"],
+                        "type": record["type"],
+                        "path": record["path"],
+                        "createdAt": record["createdAt"]
+                    })
+            except Exception as e:
+                logger.error(f"Failed to list documents: {str(e)}")
+        return documents
+
+    def delete_document(self, doc_id: str) -> bool:
+        if not self.driver:
+            return False
+        query1 = """
+        MATCH (d:Document {id: $doc_id})
+        OPTIONAL MATCH (d)-[:HAS_CHUNK]->(c:Chunk)
+        OPTIONAL MATCH (d)-[:HAS_MODALITY]->(m:ModalityMetadata)
+        DETACH DELETE d, c, m
+        """
+        query2 = """
+        MATCH (e:Entity)
+        WHERE NOT EXISTS((:Chunk)-[:MENTIONS]->(e))
+        DETACH DELETE e
+        """
+        with self.driver.session() as session:
+            try:
+                session.run(query1, doc_id=doc_id)
+                session.run(query2)
+                logger.info(f"Successfully deleted document {doc_id} and cleaned up orphan nodes.")
+                return True
+            except Exception as e:
+                logger.error(f"Failed to delete document {doc_id}: {str(e)}")
+                return False
+
+    def fetch_full_graph(self, document_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+        if not self.driver:
+            return {"chunks": [], "entities": [], "relationships": [], "modalities": []}
+            
+        # If document_ids is None/empty, fetch all documents' IDs
+        if not document_ids:
+            docs = self.list_documents()
+            document_ids = [d["id"] for d in docs]
+            
+        if not document_ids:
+            return {"chunks": [], "entities": [], "relationships": [], "modalities": []}
+            
+        chunks_query = """
+        MATCH (d:Document)-[:HAS_CHUNK]->(c:Chunk)
+        WHERE d.id IN $document_ids
+        RETURN c.id AS id, c.text AS text
+        """
+        
+        entities_query = """
+        MATCH (d:Document)-[:HAS_CHUNK]->(c:Chunk)-[:MENTIONS]->(e:Entity)
+        WHERE d.id IN $document_ids
+        RETURN DISTINCT e.id AS id, e.name AS name, e.type AS type, e.description AS description
+        """
+        
+        relationships_query = """
+        MATCH (d:Document)-[:HAS_CHUNK]->(c:Chunk)-[:MENTIONS]->(e1:Entity)
+        WHERE d.id IN $document_ids
+        MATCH (e1)-[r]->(e2:Entity)
+        MATCH (d2:Document)-[:HAS_CHUNK]->(c2:Chunk)-[:MENTIONS]->(e2)
+        WHERE d2.id IN $document_ids
+        RETURN DISTINCT e1.name AS source, e2.name AS target, type(r) AS type, r.description AS description
+        """
+        
+        modalities_query = """
+        MATCH (d:Document)-[:HAS_MODALITY]->(m:ModalityMetadata)
+        WHERE d.id IN $document_ids
+        RETURN DISTINCT m.id AS id, m.type AS type, m.caption AS caption, m.filePath AS filePath
+        """
+        
+        chunks = []
+        entities = []
+        relationships = []
+        modalities = []
+        
+        with self.driver.session() as session:
+            try:
+                c_res = session.run(chunks_query, document_ids=document_ids)
+                for record in c_res:
+                    chunks.append({"id": record["id"], "text": record["text"]})
+                    
+                e_res = session.run(entities_query, document_ids=document_ids)
+                for record in e_res:
+                    entities.append({
+                        "id": record["id"],
+                        "name": record["name"],
+                        "type": record["type"],
+                        "description": record["description"]
+                    })
+                    
+                r_res = session.run(relationships_query, document_ids=document_ids)
+                for record in r_res:
+                    relationships.append({
+                        "source": record["source"],
+                        "target": record["target"],
+                        "type": record["type"],
+                        "description": record["description"]
+                    })
+                    
+                m_res = session.run(modalities_query, document_ids=document_ids)
+                for record in m_res:
+                    modalities.append({
+                        "id": record["id"],
+                        "type": record["type"],
+                        "caption": record["caption"],
+                        "filePath": record["filePath"]
+                    })
+            except Exception as e:
+                logger.error(f"Failed to fetch full graph: {str(e)}")
+                
+        return {
+            "chunks": chunks,
+            "entities": entities,
+            "relationships": relationships,
+            "modalities": modalities
+        }
+
 searcher = Neo4jSearcher()
 
 @app.on_event("shutdown")
@@ -178,16 +328,43 @@ async def get_query_embedding(query: str, model: str) -> List[float]:
             # Fallback mock embedding
             return [0.0] * 3072
 
+@app.get("/documents")
+def list_documents():
+    try:
+        return searcher.list_documents()
+    except Exception as e:
+        logger.error(f"Error listing documents: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/documents/{doc_id}")
+def delete_document(doc_id: str):
+    try:
+        success = searcher.delete_document(doc_id)
+        if not success:
+            raise HTTPException(status_code=500, detail="Failed to delete document from database")
+        return {"status": "success", "message": f"Document {doc_id} and its associated entities/chunks deleted successfully."}
+    except Exception as e:
+        logger.error(f"Error deleting document {doc_id}: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/graph")
+def get_graph(req: GraphRequest):
+    try:
+        return searcher.fetch_full_graph(req.document_ids)
+    except Exception as e:
+        logger.error(f"Error fetching full graph: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.post("/retrieve", response_model=RetrieveResponse)
 async def retrieve(req: RetrieveRequest):
     try:
-        logger.info(f"Retrieving for query: '{req.query}' using top_k={req.top_k}")
+        logger.info(f"Retrieving for query: '{req.query}' using top_k={req.top_k}, document_ids={req.document_ids}")
         
         # 1. Fetch Query Vector from LLM Embed API
         embedding = await get_query_embedding(req.query, req.embedding_model)
 
-        # 2. Perform Neo4j Vector Search
-        chunks = searcher.vector_search(embedding, req.top_k)
+        # 2. Perform Neo4j Vector Search with optional document filter
+        chunks = searcher.vector_search(embedding, req.top_k, req.document_ids)
         
         chunk_ids = [c["id"] for c in chunks]
 

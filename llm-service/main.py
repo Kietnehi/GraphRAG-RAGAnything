@@ -197,23 +197,48 @@ async def stream(req: GenerateRequest):
 
 @app.post("/embed")
 async def embed(req: EmbedRequest):
-    # Standard large embedding is openai/text-embedding-3-large, through OpenRouter
+    model_name = req.model.lower()
+    
+    # 1. If Gemini Embedding Model is requested
+    if "gemini-embedding" in model_name:
+        try:
+            client = get_gemini_client()
+            
+            # Per gemini-embedding.md, we wrap each input string inside a types.Content object 
+            # to retrieve separate individual embeddings for each entry in a single batch request
+            contents_list = [
+                types.Content(parts=[types.Part.from_text(text=text)])
+                for text in req.texts
+            ]
+            
+            # We also support optional parameters like output_dimensionality if desired, 
+            # but by default it outputs the perfect 3072 dimensions, matching Neo4j Vector index.
+            response = client.models.embed_content(
+                model=req.model,
+                contents=contents_list
+            )
+            
+            # Extract the float values from embeddings
+            embeddings = [emb.values for emb in response.embeddings]
+            return {"embeddings": embeddings}
+            
+        except Exception as gemini_err:
+            logger.error(f"Gemini embedding generation failed: {str(gemini_err)}")
+            raise HTTPException(status_code=500, detail=f"Gemini Embedding Error: {str(gemini_err)}")
+
+    # 2. Else: Default to OpenRouter / OpenAI embeddings
     api_key = os.getenv("OPENROUTER_API_KEY")
     if not api_key:
-        # Fallback to standard OpenAI API key if OpenRouter isn't set up, or try GEMINI if configured.
-        # But we default to using OpenRouter for openai/text-embedding-3-large
-        api_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("GEMINI_API_KEY")
+        api_key = os.getenv("GEMINI_API_KEY") # Fallback to gemini api key if needed
         if not api_key:
-            raise HTTPException(status_code=500, detail="API key (OPENROUTER_API_KEY or GEMINI_API_KEY) is not set")
+            raise HTTPException(status_code=500, detail="API key is not configured in .env")
 
     try:
-        # We can implement embeddings via OpenRouter (using compatible OpenAI API)
         client = OpenAI(
             base_url="https://openrouter.ai/api/v1",
             api_key=api_key
         )
         
-        # OpenRouter does support standard embedding models like openai/text-embedding-3-large
         response = client.embeddings.create(
             model=req.model,
             input=req.texts,
@@ -222,24 +247,22 @@ async def embed(req: EmbedRequest):
         
         embeddings = [data.embedding for data in response.data]
         return {"embeddings": embeddings}
+        
     except Exception as e:
-        logger.info(f"OpenRouter embedding failed, attempting Gemini embedding fallback. Error: {str(e)}")
-        # Fallback: if Gemini API key is configured, use Gemini embeddings
+        logger.error(f"OpenRouter embedding generation failed: {str(e)}")
+        # Try a quick fallback to Gemini embed-001 if we have key
         try:
             gemini_key = os.getenv("GEMINI_API_KEY")
             if gemini_key:
                 client = genai.Client(api_key=gemini_key)
-                # Gemini embedding models: e.g. text-embedding-004
-                results = []
-                for text in req.texts:
-                    response = client.models.embed_content(
-                        model="text-embedding-004",
-                        contents=text
-                    )
-                    results.append(response.embeddings[0].values)
-                return {"embeddings": results}
+                contents_list = [types.Content(parts=[types.Part.from_text(text=t)]) for t in req.texts]
+                response = client.models.embed_content(
+                    model="gemini-embedding-2",
+                    contents=contents_list
+                )
+                return {"embeddings": [emb.values for emb in response.embeddings]}
         except Exception as fallback_err:
-            logger.error(f"Gemini fallback embedding failed: {str(fallback_err)}")
+            logger.error(f"Gemini fallback embed failed: {str(fallback_err)}")
             
         raise HTTPException(status_code=500, detail=f"Embedding Error: {str(e)}")
 

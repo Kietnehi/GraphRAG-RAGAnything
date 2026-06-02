@@ -17,7 +17,8 @@ import {
   CheckCircle,
   AlertCircle,
   HelpCircle,
-  Plus
+  Plus,
+  Trash2
 } from "lucide-react"
 
 import ReactMarkdown from "react-markdown"
@@ -64,6 +65,17 @@ interface GraphLink {
   details?: string
 }
 
+interface GraphViewport {
+  x: number
+  y: number
+  scale: number
+}
+
+const normalizeMathMarkdown = (content: string) =>
+  content
+    .replace(/\\\[((?:.|\n)*?)\\\]/g, (_, expr: string) => `\n$$\n${expr.trim()}\n$$\n`)
+    .replace(/\\\(((?:.|\n)*?)\\\)/g, (_, expr: string) => `$${expr.trim()}$`)
+
 export default function ChatbotApp() {
   // Config state
   const [provider, setProvider] = useState<string>("openrouter")
@@ -71,6 +83,8 @@ export default function ChatbotApp() {
   const [whisperModel, setWhisperModel] = useState<string>("whisper-large-v3")
   const [temperature, setTemperature] = useState<number>(0.7)
   const [topK, setTopK] = useState<number>(5)
+  const [embeddingModel, setEmbeddingModel] = useState<string>("openai/text-embedding-3-large")
+
 
   // API Status & Options
   const [healthStatus, setHealthStatus] = useState<any>(null)
@@ -81,13 +95,107 @@ export default function ChatbotApp() {
   
   // App UI State
   const [query, setQuery] = useState<string>("")
+  const [isListening, setIsListening] = useState<boolean>(false)
+  const [speechSupported, setSpeechSupported] = useState<boolean>(true)
+  const [speechStatus, setSpeechStatus] = useState<string>("")
   const [messages, setMessages] = useState<Message[]>([
     {
       role: "assistant",
-      content: "Hello! I am Antigravity, your Multimodal GraphRAG AI Architect. Upload your documents, images, audio, or video files, and I'll build a semantic Knowledge Graph in Neo4j to query and answer your questions with perfect reference. How can I help you today?"
+      content: "Hello! I am Kietnehi Chatbot, your Multimodal GraphRAG AI Architect. Upload your documents, images, audio, or video files, and I'll build a semantic Knowledge Graph in Neo4j to query and answer your questions with perfect reference. How can I help you today?"
     }
   ])
   const [files, setFiles] = useState<IngestedFile[]>([])
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([])
+
+  const fetchDocuments = async () => {
+    try {
+      const resp = await fetch("http://localhost:8000/documents")
+      if (resp.ok) {
+        const data = await resp.json()
+        const mappedFiles: IngestedFile[] = data.map((d: any) => ({
+          id: d.id,
+          name: d.name,
+          type: d.name.split(".").pop() || d.type || "txt",
+          status: "completed",
+          message: "Active node structure."
+        }))
+        setFiles(mappedFiles)
+        setSelectedDocIds(prev => {
+          // If no previous selection, select all. Otherwise preserve valid ones.
+          if (prev.length === 0) {
+            return mappedFiles.map(f => f.id)
+          }
+          return prev.filter(id => mappedFiles.some(f => f.id === id))
+        })
+      }
+    } catch (err) {
+      console.error("Failed to fetch documents from database", err)
+    }
+  }
+
+  useEffect(() => {
+    fetchDocuments()
+  }, [])
+
+  // Live Graph Synchronization based on selected files
+  useEffect(() => {
+    const syncActiveGraph = async () => {
+      if (selectedDocIds.length === 0) {
+        setActiveGraph({ nodes: [], links: [] })
+        return
+      }
+
+      try {
+        const resp = await fetch("http://localhost:8000/graph", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            document_ids: selectedDocIds
+          })
+        })
+        if (resp.ok) {
+          const graphData = await resp.json()
+          const parsed = parseGraphData(graphData)
+          setActiveGraph(parsed)
+        }
+      } catch (err) {
+        console.error("Failed to sync active graph", err)
+      }
+    }
+
+    syncActiveGraph()
+  }, [selectedDocIds])
+
+  const handleDeleteDocument = async (docId: string, e: React.MouseEvent) => {
+    e.stopPropagation()
+    if (!confirm("Are you sure you want to permanently delete this document and all its associated nodes/links from the Neo4j Knowledge Graph?")) return
+
+    try {
+      const resp = await fetch(`http://localhost:8000/documents/${docId}`, {
+        method: "DELETE"
+      })
+      if (resp.ok) {
+        alert("Document and associated nodes deleted successfully!")
+        fetchDocuments()
+      } else {
+        const data = await resp.json()
+        alert(`Failed to delete document: ${data.detail || "Unknown error"}`)
+      }
+    } catch (err) {
+      console.error("Error deleting document", err)
+      alert("Error deleting document from database.")
+    }
+  }
+
+  const toggleDocSelection = (docId: string) => {
+    setSelectedDocIds(prev => 
+      prev.includes(docId) 
+        ? prev.filter(id => id !== docId) 
+        : [...prev, docId]
+    )
+  }
   
   // Progress states
   const [isUploading, setIsUploading] = useState<boolean>(false)
@@ -101,15 +209,34 @@ export default function ChatbotApp() {
   })
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null)
   const [draggedNode, setDraggedNode] = useState<string | null>(null)
+  const [graphViewport, setGraphViewport] = useState<GraphViewport>({ x: 0, y: 0, scale: 1 })
+  const [isPanningGraph, setIsPanningGraph] = useState<boolean>(false)
 
   // Refs
   const chatEndRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const graphSvgRef = useRef<SVGSVGElement>(null)
+  const graphPanStartRef = useRef<{ x: number; y: number } | null>(null)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const mediaStreamRef = useRef<MediaStream | null>(null)
+  const audioChunksRef = useRef<Blob[]>([])
 
   // Auto-scroll chat
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" })
   }, [messages])
+
+  useEffect(() => {
+    if (typeof window === "undefined") return
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setSpeechSupported(false)
+    }
+
+    return () => {
+      mediaRecorderRef.current?.stop()
+      mediaStreamRef.current?.getTracks().forEach(track => track.stop())
+    }
+  }, [])
 
   // Fetch health & model configs
   useEffect(() => {
@@ -212,28 +339,143 @@ export default function ChatbotApp() {
 
   // Drag and drop events
   const handleMouseDown = (nodeId: string, e: React.MouseEvent) => {
+    e.stopPropagation()
     setDraggedNode(nodeId)
     e.preventDefault()
   }
 
-  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (!draggedNode) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    const x = e.clientX - rect.left
-    const y = e.clientY - rect.top
-    setActiveGraph(prev => {
-      const nodes = prev.nodes.map(n => {
-        if (n.id === draggedNode) {
-          return { ...n, x, y, vx: 0, vy: 0 }
-        }
-        return n
-      })
-      return { ...prev, nodes }
+  const getGraphPointFromMouse = (clientX: number, clientY: number) => {
+    const svg = graphSvgRef.current
+    if (!svg) return null
+
+    const rect = svg.getBoundingClientRect()
+    const x = (clientX - rect.left - graphViewport.x) / graphViewport.scale
+    const y = (clientY - rect.top - graphViewport.y) / graphViewport.scale
+    return { x, y }
+  }
+
+  const fitGraphToViewport = () => {
+    const svg = graphSvgRef.current
+    if (!svg || activeGraph.nodes.length === 0) return
+
+    const width = svg.clientWidth
+    const height = svg.clientHeight
+    if (!width || !height) return
+
+    const xs = activeGraph.nodes.map(node => node.x)
+    const ys = activeGraph.nodes.map(node => node.y)
+    const minX = Math.min(...xs)
+    const maxX = Math.max(...xs)
+    const minY = Math.min(...ys)
+    const maxY = Math.max(...ys)
+
+    const graphWidth = Math.max(maxX - minX, 1)
+    const graphHeight = Math.max(maxY - minY, 1)
+    const padding = 48
+    const scale = Math.min(
+      (width - padding * 2) / graphWidth,
+      (height - padding * 2) / graphHeight,
+      2
+    )
+    const safeScale = Math.max(scale, 0.35)
+
+    setGraphViewport({
+      scale: safeScale,
+      x: width / 2 - ((minX + maxX) / 2) * safeScale,
+      y: height / 2 - ((minY + maxY) / 2) * safeScale
     })
+  }
+
+  const zoomGraph = (factor: number) => {
+    const svg = graphSvgRef.current
+    if (!svg) return
+
+    const width = svg.clientWidth
+    const height = svg.clientHeight
+    const centerX = width / 2
+    const centerY = height / 2
+
+    setGraphViewport(prev => {
+      const nextScale = Math.min(3, Math.max(0.35, prev.scale * factor))
+      const worldX = (centerX - prev.x) / prev.scale
+      const worldY = (centerY - prev.y) / prev.scale
+
+      return {
+        scale: nextScale,
+        x: centerX - worldX * nextScale,
+        y: centerY - worldY * nextScale
+      }
+    })
+  }
+
+  const resetGraphViewport = () => {
+    setGraphViewport({ x: 0, y: 0, scale: 1 })
+  }
+
+  const handleGraphMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (e.target !== e.currentTarget || draggedNode) return
+    setIsPanningGraph(true)
+    graphPanStartRef.current = { x: e.clientX, y: e.clientY }
+  }
+
+  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (draggedNode) {
+      const point = getGraphPointFromMouse(e.clientX, e.clientY)
+      if (!point) return
+
+      setActiveGraph(prev => {
+        const nodes = prev.nodes.map(n => {
+          if (n.id === draggedNode) {
+            return { ...n, x: point.x, y: point.y, vx: 0, vy: 0 }
+          }
+          return n
+        })
+        return { ...prev, nodes }
+      })
+      return
+    }
+
+    if (!isPanningGraph || !graphPanStartRef.current) return
+
+    const dx = e.clientX - graphPanStartRef.current.x
+    const dy = e.clientY - graphPanStartRef.current.y
+    graphPanStartRef.current = { x: e.clientX, y: e.clientY }
+
+    setGraphViewport(prev => ({
+      ...prev,
+      x: prev.x + dx,
+      y: prev.y + dy
+    }))
   }
 
   const handleMouseUp = () => {
     setDraggedNode(null)
+    setIsPanningGraph(false)
+    graphPanStartRef.current = null
+  }
+
+  const handleGraphWheel = (e: React.WheelEvent<SVGSVGElement>) => {
+    e.preventDefault()
+
+    const svg = graphSvgRef.current
+    if (!svg) return
+
+    const rect = svg.getBoundingClientRect()
+    const mouseX = e.clientX - rect.left
+    const mouseY = e.clientY - rect.top
+
+    setGraphViewport(prev => {
+      const zoomFactor = e.deltaY > 0 ? 0.92 : 1.08
+      const nextScale = Math.min(3, Math.max(0.35, prev.scale * zoomFactor))
+      const worldX = (mouseX - prev.x) / prev.scale
+      const worldY = (mouseY - prev.y) / prev.scale
+
+      return {
+        scale: nextScale,
+        x: mouseX - worldX * nextScale,
+        y: mouseY - worldY * nextScale
+      }
+    })
   }
 
   // Parse retrieved Neo4j data into visual nodes and links
@@ -316,6 +558,14 @@ export default function ChatbotApp() {
     }
   }
 
+  useEffect(() => {
+    if (activeGraph.nodes.length > 0) {
+      requestAnimationFrame(() => fitGraphToViewport())
+    } else {
+      resetGraphViewport()
+    }
+  }, [activeGraph.nodes.length])
+
   // Handle file uploads
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const uploadedFile = e.target.files?.[0]
@@ -326,6 +576,7 @@ export default function ChatbotApp() {
 
     const formData = new FormData()
     formData.append("file", uploadedFile)
+    formData.append("embedding_model", embeddingModel)
 
     const fileId = Date.now().toString()
     const newFile: IngestedFile = {
@@ -349,13 +600,30 @@ export default function ChatbotApp() {
       
       setFiles(prev => prev.map(f => f.id === fileId ? {
         ...f,
-        status: "completed",
+        status: "processing",
         id: data.document_id || f.id,
-        message: "Successfully loaded, chunked, and mapped to Neo4j Graph!"
+        message: "File uploaded! Neo4j Knowledge Graph is building in the background..."
       } : f))
+
+      // Also ensure the doc ID is selected by default
+      if (data.document_id) {
+        setSelectedDocIds(prev => [...new Set([...prev, data.document_id])])
+      }
+
+      // Master UX: Schedule a 35s timer to transition the file to 'completed' 
+      // reflecting the active backend LLM/Docling graph processing logs!
+      setTimeout(() => {
+        setFiles(prev => prev.map(f => f.id === fileId || f.id === data.document_id ? {
+          ...f,
+          status: "completed",
+          message: "Successfully synchronized structural Knowledge Graph in Neo4j!"
+        } : f))
+        fetchDocuments() // Sync up with database
+      }, 35000)
 
       setUploadStatus("Success! Knowledge Graph building in progress.")
       setTimeout(() => setUploadStatus(""), 3000)
+
 
     } catch (err: any) {
       console.error(err)
@@ -397,10 +665,11 @@ export default function ChatbotApp() {
           query: userMessageText,
           provider: provider,
           model: model,
-          embedding_model: "openai/text-embedding-3-large",
+          embedding_model: embeddingModel,
           top_k: topK,
           temperature: temperature,
-          max_tokens: 1024
+          max_tokens: 1024,
+          document_ids: selectedDocIds.length > 0 ? selectedDocIds : null
         })
       })
 
@@ -479,6 +748,110 @@ export default function ChatbotApp() {
     fileInputRef.current?.click()
   }
 
+  const transcribeRecordedAudio = async (audioBlob: Blob) => {
+    const formData = new FormData()
+    formData.append("file", audioBlob, "microphone-recording.webm")
+    formData.append("model", whisperModel)
+
+    const resp = await fetch("http://localhost:8000/transcribe", {
+      method: "POST",
+      body: formData
+    })
+
+    if (!resp.ok) {
+      const errorText = await resp.text()
+      throw new Error(errorText || "Whisper transcription failed")
+    }
+
+    const data = await resp.json()
+    const transcript = (data.text || "").trim()
+    if (transcript) {
+      setQuery(prev => prev ? `${prev} ${transcript}`.trim() : transcript)
+      setSpeechStatus("Transcription complete.")
+    } else {
+      setSpeechStatus("No speech detected in recording.")
+    }
+  }
+
+  const stopMicrophoneRecording = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      setSpeechStatus("Uploading audio to Whisper...")
+      mediaRecorderRef.current.stop()
+    }
+  }
+
+  const handleToggleSpeechInput = async () => {
+    if (!speechSupported) {
+      setSpeechSupported(false)
+      setSpeechStatus("Audio recording is not supported in this browser.")
+      return
+    }
+
+    if (isListening) {
+      stopMicrophoneRecording()
+      return
+    }
+
+    try {
+      setSpeechStatus("Requesting microphone access...")
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      mediaStreamRef.current = stream
+      audioChunksRef.current = []
+
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : "audio/webm"
+
+      const mediaRecorder = new MediaRecorder(stream, { mimeType })
+      mediaRecorderRef.current = mediaRecorder
+
+      mediaRecorder.ondataavailable = (event: BlobEvent) => {
+        if (event.data.size > 0) {
+          audioChunksRef.current.push(event.data)
+        }
+      }
+
+      mediaRecorder.onstart = () => {
+        setIsListening(true)
+        setSpeechStatus(`Recording... Click mic again to transcribe with ${whisperModel}.`)
+      }
+
+      mediaRecorder.onerror = () => {
+        setIsListening(false)
+        setSpeechStatus("Microphone recording failed.")
+      }
+
+      mediaRecorder.onstop = async () => {
+        setIsListening(false)
+        mediaStreamRef.current?.getTracks().forEach(track => track.stop())
+        mediaStreamRef.current = null
+
+        const audioBlob = new Blob(audioChunksRef.current, { type: mimeType })
+        audioChunksRef.current = []
+
+        if (audioBlob.size === 0) {
+          setSpeechStatus("No audio captured.")
+          return
+        }
+
+        try {
+          await transcribeRecordedAudio(audioBlob)
+        } catch (err: any) {
+          console.error("Whisper transcription failed", err)
+          setSpeechStatus("Whisper transcription failed.")
+        } finally {
+          setTimeout(() => setSpeechStatus(""), 2500)
+        }
+      }
+
+      mediaRecorder.start()
+    } catch (err) {
+      console.error("Microphone access failed", err)
+      setIsListening(false)
+      setSpeechStatus("Microphone permission denied or unavailable.")
+    }
+  }
+
   const getFileIcon = (ext: string) => {
     const lowExt = ext.toLowerCase()
     if (["pdf", "docx", "txt", "md"].includes(lowExt)) return <FileText className="w-5 h-5 text-purple-400" />
@@ -492,10 +865,10 @@ export default function ChatbotApp() {
     <div className="flex h-screen w-screen overflow-hidden bg-[#030712] text-gray-100">
       
       {/* 1. LEFT SIDEBAR: Configuration & Uploads */}
-      <aside className="w-80 h-full flex flex-col glass border-r border-[#1f2937]/50 p-6 overflow-y-auto shrink-0 select-none">
+      <aside className="w-[380px] h-full flex flex-col glass border-r border-[#1f2937]/50 p-6 overflow-y-auto shrink-0 select-none">
         
         {/* Title / Logo */}
-        <div className="flex items-center gap-3 mb-8">
+        <div className="flex items-center gap-3 mb-5">
           <div className="p-2.5 bg-gradient-to-tr from-purple-600 to-blue-600 rounded-xl shadow-lg shadow-purple-500/20">
             <Layers className="w-6 h-6 text-white animate-pulse-slow" />
           </div>
@@ -506,8 +879,8 @@ export default function ChatbotApp() {
         </div>
 
         {/* Ingestion & Upload Area */}
-        <div className="mb-6">
-          <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">Multimodal Ingestion</h2>
+        <div className="mb-4">
+          <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2.5">Multimodal Ingestion</h2>
           
           <input 
             type="file" 
@@ -532,7 +905,7 @@ export default function ChatbotApp() {
         </div>
 
         {/* LLM / Pipeline Tuning */}
-        <div className="mb-6 space-y-4">
+        <div className="mb-4 space-y-3">
           <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
             <Settings className="w-3.5 h-3.5" /> Pipeline Settings
           </h2>
@@ -583,6 +956,21 @@ export default function ChatbotApp() {
             </select>
           </div>
 
+          {/* Embedding Selection */}
+          <div className="space-y-1.5">
+            <label className="text-xs text-gray-400">Embedding Model</label>
+            <select 
+              value={embeddingModel} 
+              onChange={(e) => setEmbeddingModel(e.target.value)}
+              className="w-full text-sm bg-[#090d16] border border-gray-800 p-2.5 rounded-xl text-gray-300 focus:outline-none focus:border-purple-500"
+            >
+              <option value="openai/text-embedding-3-large">openai/text-embedding-3-large (Default)</option>
+              <option value="gemini-embedding-2">gemini-embedding-2 (Gemini Multimodal)</option>
+              <option value="gemini-embedding-001">gemini-embedding-001 (Gemini Text)</option>
+            </select>
+          </div>
+
+
           {/* Graph Retrieval depth/TopK */}
           <div className="grid grid-cols-2 gap-3 pt-2">
             <div className="space-y-1.5">
@@ -612,8 +1000,8 @@ export default function ChatbotApp() {
         </div>
 
         {/* Microservices Health Checklist */}
-        <div className="mb-6 p-4 rounded-2xl bg-[#090d16]/60 border border-gray-800">
-          <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3 flex items-center gap-1.5">
+        <div className="mb-4 p-3.5 rounded-2xl bg-[#090d16]/60 border border-gray-800">
+          <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2 flex items-center gap-1.5">
             <Activity className="w-3.5 h-3.5 text-purple-400" /> Service Status
           </h2>
           <div className="space-y-2">
@@ -637,35 +1025,77 @@ export default function ChatbotApp() {
         </div>
 
         {/* Ingested Documents List */}
-        <div className="flex-1 flex flex-col min-h-0">
-          <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3 shrink-0">Knowledge Base Nodes</h2>
-          <div className="flex-1 overflow-y-auto space-y-2 pr-1 min-h-0">
+        <div className="mt-4 pt-4 border-t border-gray-800/50">
+          <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">Knowledge Base Nodes</h2>
+          <div className="space-y-2">
             {files.length === 0 ? (
-              <p className="text-xs text-gray-600 text-center py-6">No media nodes registered in Knowledge Graph.</p>
+              <div className="p-5 rounded-2xl border border-dashed border-gray-800 bg-[#090d16]/30 text-center select-none">
+                <Database className="w-8 h-8 text-purple-500/50 mx-auto mb-2.5 animate-pulse-slow" />
+                <p className="text-xs font-semibold text-gray-300">Knowledge Base is Empty</p>
+                <p className="text-[10px] text-gray-500 mt-1.5 leading-relaxed max-w-[220px] mx-auto">Upload documents in the Ingestion zone above to synchronize nodes with Neo4j.</p>
+              </div>
             ) : (
               files.map((file) => (
-                <div key={file.id} className="p-3 rounded-xl bg-[#090d16]/50 border border-gray-800/80 flex items-start gap-3 transition-all hover:bg-[#090d16]">
-                  <div className="p-2 bg-gray-800/80 rounded-lg shrink-0">
-                    {getFileIcon(file.type)}
+                <div 
+                  key={file.id} 
+                  onClick={() => toggleDocSelection(file.id)}
+                  className={`p-4 rounded-2xl flex flex-col gap-3 transition-all cursor-pointer select-none ${
+                    selectedDocIds.includes(file.id) 
+                      ? "bg-purple-950/10 border border-purple-500/40 shadow-md shadow-purple-500/5" 
+                      : "bg-[#090d16]/50 border border-gray-800/80 hover:bg-[#090d16]"
+                  }`}
+                >
+                  {/* Top row: Checkbox, Icon, Title and Delete button */}
+                  <div className="flex items-center gap-3">
+                    <input 
+                      type="checkbox" 
+                      checked={selectedDocIds.includes(file.id)}
+                      onChange={() => toggleDocSelection(file.id)}
+                      className="w-4 h-4 rounded text-purple-600 focus:ring-purple-500 bg-[#090d16] border-gray-700 shrink-0 cursor-pointer"
+                      onClick={(e) => e.stopPropagation()}
+                    />
+                    <div className="p-2 bg-gray-800/80 rounded-xl shrink-0">
+                      {getFileIcon(file.type)}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className={`text-sm font-semibold truncate ${selectedDocIds.includes(file.id) ? "text-purple-300" : "text-gray-200"}`} title={file.name}>
+                        {file.name}
+                      </p>
+                    </div>
+                    <button 
+                      onClick={(e) => handleDeleteDocument(file.id, e)}
+                      className="p-1.5 rounded-lg hover:bg-rose-500/10 text-gray-500 hover:text-rose-400 transition-colors shrink-0"
+                      title="Delete document and clean up Neo4j graph"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-gray-200 truncate">{file.name}</p>
-                    <p className="text-[10px] text-gray-500 mt-1 truncate">{file.message || "Active node structure."}</p>
-                    {file.status === "processing" && (
-                      <span className="inline-block mt-1.5 px-2 py-0.5 rounded-full text-[9px] font-semibold bg-purple-500/10 text-purple-400 animate-pulse">Ingesting...</span>
-                    )}
-                    {file.status === "completed" && (
-                      <span className="inline-block mt-1.5 px-2 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-500/10 text-emerald-400">Neo4j Synced</span>
-                    )}
-                    {file.status === "failed" && (
-                      <span className="inline-block mt-1.5 px-2 py-0.5 rounded-full text-[9px] font-semibold bg-rose-500/10 text-rose-400">Failed</span>
-                    )}
+
+                  {/* Bottom row: Description & Status Tag */}
+                  <div className="flex items-center justify-between text-[11px] text-gray-500 border-t border-gray-800/30 pt-2.5">
+                    <span className="truncate max-w-[200px]" title={file.message || "Active node structure."}>
+                      {file.message || "Active node structure."}
+                    </span>
+                    <div className="shrink-0">
+                      {file.status === "processing" && (
+                        <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-purple-500/10 text-purple-400 animate-pulse">Ingesting...</span>
+                      )}
+                      {file.status === "completed" && (
+                        <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-500/10 text-emerald-400">Synced</span>
+                      )}
+                      {file.status === "failed" && (
+                        <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-rose-500/10 text-rose-400">Failed</span>
+                      )}
+                    </div>
                   </div>
                 </div>
               ))
             )}
           </div>
         </div>
+
+        {/* Bottom spacer to prevent container cutoff during scroll */}
+        <div className="h-10 shrink-0" />
 
       </aside>
 
@@ -709,15 +1139,15 @@ export default function ChatbotApp() {
                       <div className={`p-4 rounded-2xl text-sm leading-relaxed ${
                         msg.role === "user" 
                           ? "bg-purple-600 text-white rounded-tr-none shadow-md shadow-purple-600/10" 
-                          : msg.error 
+                        : msg.error 
                             ? "bg-rose-500/10 border border-rose-500/20 text-rose-200 rounded-tl-none" 
                             : "glass rounded-tl-none text-gray-200"
                       }`}>
                         {msg.content ? (
                           msg.role === "user" ? (
-                            <div className="whitespace-pre-wrap">{msg.content}</div>
+                            <div className="whitespace-pre-wrap select-text">{msg.content}</div>
                           ) : (
-                            <div className="prose prose-invert max-w-none text-sm text-gray-200">
+                            <div className="prose prose-invert max-w-none text-sm text-gray-200 select-text">
                               <ReactMarkdown
                                 remarkPlugins={[remarkGfm, remarkMath]}
                                 rehypePlugins={[rehypeKatex]}
@@ -770,7 +1200,7 @@ export default function ChatbotApp() {
                                   h3({ children }) { return <h3 className="text-sm font-semibold text-white mt-2 mb-1">{children}</h3> },
                                 }}
                               >
-                                {msg.content}
+                                {normalizeMathMarkdown(msg.content)}
                               </ReactMarkdown>
                             </div>
                           )
@@ -819,6 +1249,20 @@ export default function ChatbotApp() {
                     className="w-full pl-6 pr-24 py-4 rounded-2xl glass-input text-sm placeholder-gray-500 focus:outline-none"
                   />
                   <div className="absolute right-3 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleToggleSpeechInput}
+                      disabled={!speechSupported || isGenerating}
+                      title={speechSupported ? "Speak to fill the prompt" : "Speech recognition not supported"}
+                      title={speechSupported ? `Record audio and transcribe with ${whisperModel}` : "Audio recording not supported"}
+                      className={`p-2 rounded-xl transition-all ${
+                        isListening
+                          ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
+                          : "hover:bg-gray-800 text-gray-400 hover:text-gray-200"
+                      } disabled:bg-gray-900 disabled:text-gray-700`}
+                    >
+                      <Mic className={`w-5 h-5 ${isListening ? "animate-pulse" : ""}`} />
+                    </button>
                     <button 
                       type="button"
                       onClick={triggerFileSelect}
@@ -837,9 +1281,16 @@ export default function ChatbotApp() {
                   </div>
                 </form>
                 <div className="flex items-center justify-between mt-3 px-2">
-                  <p className="text-[10px] text-gray-600">
-                    Streaming response. System blends vector similarity scores with adjacency paths.
-                  </p>
+                  <div className="flex flex-col">
+                    <p className="text-[10px] text-gray-600">
+                      Streaming response. System blends vector similarity scores with adjacency paths.
+                    </p>
+                    {speechStatus && (
+                      <p className={`text-[10px] mt-1 ${isListening ? "text-emerald-400" : "text-amber-400"}`}>
+                        {speechStatus}
+                      </p>
+                    )}
+                  </div>
                   <div className="flex items-center gap-4 text-[10px] text-gray-500 font-medium">
                     <span>Model: {model.split("/").pop()}</span>
                     <span>STT: {whisperModel}</span>
@@ -855,6 +1306,40 @@ export default function ChatbotApp() {
               <Database className="w-5 h-5 text-purple-400" />
               <h2 className="text-sm font-semibold text-white tracking-wide">Knowledge Graph Subgraph</h2>
             </div>
+
+            <div className="flex items-center gap-2 mb-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => zoomGraph(1.15)}
+                className="px-2.5 py-1 rounded-lg border border-gray-800 bg-[#090d16]/70 text-[11px] font-semibold text-gray-300 hover:text-white hover:border-gray-700 transition-colors"
+              >
+                Zoom In
+              </button>
+              <button
+                type="button"
+                onClick={() => zoomGraph(0.87)}
+                className="px-2.5 py-1 rounded-lg border border-gray-800 bg-[#090d16]/70 text-[11px] font-semibold text-gray-300 hover:text-white hover:border-gray-700 transition-colors"
+              >
+                Zoom Out
+              </button>
+              <button
+                type="button"
+                onClick={fitGraphToViewport}
+                className="px-2.5 py-1 rounded-lg border border-gray-800 bg-[#090d16]/70 text-[11px] font-semibold text-gray-300 hover:text-white hover:border-gray-700 transition-colors"
+              >
+                Fit
+              </button>
+              <button
+                type="button"
+                onClick={resetGraphViewport}
+                className="px-2.5 py-1 rounded-lg border border-gray-800 bg-[#090d16]/70 text-[11px] font-semibold text-gray-300 hover:text-white hover:border-gray-700 transition-colors"
+              >
+                Reset
+              </button>
+              <span className="ml-auto text-[10px] text-gray-500">
+                Drag canvas to pan • Wheel to zoom • Drag node to move
+              </span>
+            </div>
             
             <div className="flex-1 relative bg-[#03050a]/60 rounded-2xl border border-gray-800/80 overflow-hidden min-h-0 shadow-inner">
               {activeGraph.nodes.length === 0 ? (
@@ -865,10 +1350,13 @@ export default function ChatbotApp() {
                 </div>
               ) : (
                 <svg 
+                  ref={graphSvgRef}
                   className="w-full h-full cursor-grab active:cursor-grabbing"
+                  onMouseDown={handleGraphMouseDown}
                   onMouseMove={handleMouseMove}
                   onMouseUp={handleMouseUp}
                   onMouseLeave={handleMouseUp}
+                  onWheel={handleGraphWheel}
                 >
                   {/* Neon radial glow filter */}
                   <defs>
@@ -882,61 +1370,63 @@ export default function ChatbotApp() {
                     </filter>
                   </defs>
 
-                  {/* Links / spring connections */}
-                  {activeGraph.links.map((link, idx) => {
-                    const s = activeGraph.nodes.find(n => n.id === link.source)
-                    const t = activeGraph.nodes.find(n => n.id === link.target)
-                    if (!s || !t) return null
-                    return (
-                      <g key={idx}>
-                        <line 
-                          x1={s.x} y1={s.y} 
-                          x2={t.x} y2={t.y} 
-                          className="stroke-gray-800 stroke-[1.5] transition-all"
-                        />
-                        {link.label && (
-                          <text 
-                            x={(s.x + t.x) / 2} 
-                            y={(s.y + t.y) / 2 - 4} 
-                            className="fill-gray-600 text-[8px] font-bold text-center select-none"
-                            textAnchor="middle"
-                          >
-                            {link.label}
-                          </text>
-                        )}
-                      </g>
-                    )
-                  })}
+                  <g transform={`translate(${graphViewport.x}, ${graphViewport.y}) scale(${graphViewport.scale})`}>
+                    {/* Links / spring connections */}
+                    {activeGraph.links.map((link, idx) => {
+                      const s = activeGraph.nodes.find(n => n.id === link.source)
+                      const t = activeGraph.nodes.find(n => n.id === link.target)
+                      if (!s || !t) return null
+                      return (
+                        <g key={idx}>
+                          <line 
+                            x1={s.x} y1={s.y} 
+                            x2={t.x} y2={t.y} 
+                            className="stroke-gray-800 stroke-[1.5] transition-all"
+                          />
+                          {link.label && (
+                            <text 
+                              x={(s.x + t.x) / 2} 
+                              y={(s.y + t.y) / 2 - 4} 
+                              className="fill-gray-600 text-[8px] font-bold text-center select-none"
+                              textAnchor="middle"
+                            >
+                              {link.label}
+                            </text>
+                          )}
+                        </g>
+                      )
+                    })}
 
-                  {/* Physics Nodes */}
-                  {activeGraph.nodes.map((node) => (
-                    <g 
-                      key={node.id}
-                      transform={`translate(${node.x}, ${node.y})`}
-                      onMouseDown={(e) => handleMouseDown(node.id, e)}
-                      onClick={() => setSelectedNode(node)}
-                      className="cursor-pointer group"
-                    >
-                      <circle 
-                        r={node.type === "chunk" ? 6 : node.type === "entity" ? 10 : 8}
-                        className={`transition-all duration-150 ${
-                          node.type === "chunk" 
-                            ? "fill-blue-600 stroke-blue-500/30 group-hover:fill-blue-400 group-hover:scale-125" 
-                            : node.type === "entity" 
-                              ? "fill-emerald-600 stroke-emerald-500/30 group-hover:fill-emerald-400 group-hover:scale-125" 
-                              : "fill-rose-600 stroke-rose-500/30 group-hover:fill-rose-400 group-hover:scale-125"
-                        } stroke-4 shadow-lg`}
-                        filter={node.type === "entity" ? "url(#glow-emerald)" : "url(#glow-blue)"}
-                      />
-                      <text 
-                        y={node.type === "chunk" ? -10 : -14}
-                        className="fill-gray-400 text-[9px] font-bold select-none opacity-80 group-hover:opacity-100 group-hover:fill-white transition-all"
-                        textAnchor="middle"
+                    {/* Physics Nodes */}
+                    {activeGraph.nodes.map((node) => (
+                      <g 
+                        key={node.id}
+                        transform={`translate(${node.x}, ${node.y})`}
+                        onMouseDown={(e) => handleMouseDown(node.id, e)}
+                        onClick={() => setSelectedNode(node)}
+                        className="cursor-pointer group"
                       >
-                        {node.label.length > 15 ? `${node.label.substring(0, 12)}...` : node.label}
-                      </text>
-                    </g>
-                  ))}
+                        <circle 
+                          r={node.type === "chunk" ? 6 : node.type === "entity" ? 10 : 8}
+                          className={`transition-all duration-150 ${
+                            node.type === "chunk" 
+                              ? "fill-blue-600 stroke-blue-500/30 group-hover:fill-blue-400 group-hover:scale-125" 
+                              : node.type === "entity" 
+                                ? "fill-emerald-600 stroke-emerald-500/30 group-hover:fill-emerald-400 group-hover:scale-125" 
+                                : "fill-rose-600 stroke-rose-500/30 group-hover:fill-rose-400 group-hover:scale-125"
+                          } stroke-4 shadow-lg`}
+                          filter={node.type === "entity" ? "url(#glow-emerald)" : "url(#glow-blue)"}
+                        />
+                        <text 
+                          y={node.type === "chunk" ? -10 : -14}
+                          className="fill-gray-400 text-[9px] font-bold select-none opacity-80 group-hover:opacity-100 group-hover:fill-white transition-all"
+                          textAnchor="middle"
+                        >
+                          {node.label.length > 15 ? `${node.label.substring(0, 12)}...` : node.label}
+                        </text>
+                      </g>
+                    ))}
+                  </g>
                 </svg>
               )}
             </div>

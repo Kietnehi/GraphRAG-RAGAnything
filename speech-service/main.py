@@ -1,4 +1,5 @@
 import os
+import tempfile
 import logging
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,11 +52,11 @@ async def transcribe(
         )
 
     try:
-        # Save uploaded file temporarily
-        temp_file_path = f"temp_{file.filename}"
-        with open(temp_file_path, "wb") as buffer:
+        suffix = os.path.splitext(file.filename or "")[1] or ".webm"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as buffer:
             content = await file.read()
             buffer.write(content)
+            temp_file_path = buffer.name
 
         logger.info(f"Transcribing {file.filename} using {model}")
         

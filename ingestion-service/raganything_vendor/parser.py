@@ -1639,12 +1639,23 @@ class DoclingParser(Parser):
             allow_ocr (bool): Enable OCR on scanned content (default: True).
             artifacts_path (str): Path to a custom Docling models directory.
         """
-        from docling.document_converter import DocumentConverter, PdfFormatOption
-        from docling.datamodel.base_models import InputFormat
-        from docling.datamodel.pipeline_options import (
-            PdfPipelineOptions,
-            TableFormerMode,
-        )
+        from docling.document_converter import DocumentConverter
+
+        use_legacy_pdf_format_option = True
+        try:
+            from docling.document_converter import PdfFormatOption
+            from docling.datamodel.base_models import InputFormat
+            from docling.datamodel.pipeline_options import (
+                PdfPipelineOptions,
+                TableFormerMode,
+            )
+        except ImportError:
+            use_legacy_pdf_format_option = False
+            from docling.datamodel.base_models import (
+                AssembleOptions,
+                PipelineOptions as PdfPipelineOptions,
+            )
+            TableFormerMode = None
 
         table_mode = str(kwargs.get("table_mode", "fast")).lower()
         do_tables = bool(kwargs.get("tables", True))
@@ -1664,7 +1675,7 @@ class DoclingParser(Parser):
             pipeline_options.do_ocr = do_ocr
         if hasattr(pipeline_options, "do_table_structure"):
             pipeline_options.do_table_structure = do_tables
-        if hasattr(pipeline_options, "table_structure_options"):
+        if hasattr(pipeline_options, "table_structure_options") and TableFormerMode is not None:
             try:
                 pipeline_options.table_structure_options.mode = (
                     TableFormerMode.ACCURATE
@@ -1679,10 +1690,16 @@ class DoclingParser(Parser):
         # Ask Docling to embed picture bytes in the exported dict so that
         # `read_from_block` can extract them from `block["image"]["uri"]`
         # without a second pass over the source document.
+        assemble_options = None
         if hasattr(pipeline_options, "generate_picture_images"):
             pipeline_options.generate_picture_images = True
         if hasattr(pipeline_options, "images_scale"):
             pipeline_options.images_scale = 2.0
+        if not use_legacy_pdf_format_option:
+            assemble_options = AssembleOptions(
+                keep_page_images=True,
+                images_scale=2.0,
+            )
 
         # Slow path: serialize converter construction so that concurrent
         # first-use against the same cache_key doesn't load Docling's models
@@ -1692,11 +1709,18 @@ class DoclingParser(Parser):
             cached = self._converter_cache.get(cache_key)
             if cached is not None:
                 return cached
-            converter = DocumentConverter(
-                format_options={
-                    InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
-                }
-            )
+            if use_legacy_pdf_format_option:
+                converter = DocumentConverter(
+                    format_options={
+                        InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
+                    }
+                )
+            else:
+                converter = DocumentConverter(
+                    artifacts_path=artifacts_path,
+                    pipeline_options=pipeline_options,
+                    assemble_options=assemble_options,
+                )
             self._converter_cache[cache_key] = converter
             return converter
 

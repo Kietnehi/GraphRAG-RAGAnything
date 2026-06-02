@@ -194,16 +194,128 @@ Audio and video files are forwarded to the Speech Service. It uses the `groq` SD
    - Neo4j graph admin panel: [http://localhost:7474](http://localhost:7474) (Username: `neo4j`, Password: `password123`)
    - API Gateway OpenAPI docs: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-5. **How to test the system**:
+5. **Neo4j login**:
+  - Open [http://localhost:7474](http://localhost:7474)
+  - Username: `neo4j`
+  - Password: `password123`
+  - Click **Connect** to access the Neo4j Browser
+
+6. **How to test the system**:
    - **Step 1**: Open the Next.js interface and click the "Ingest Document / Media" button to upload a research PDF, design image, or short interview audio/video clip.
    - **Step 2**: Wait a few seconds while the system performs chunking, identifies the entity graph in Neo4j, and runs speech-to-text for multimodal files.
    - **Step 3**: Choose an LLM provider (for example: Gemini) and model (for example: `gemini-3.5-flash`).
    - **Step 4**: Enter a question in the chat box (Example: *"What are the main entities discussed in the document?"*). The system will immediately run hybrid graph retrieval and display a smooth streaming response along with referenced graph metadata tags.
 
+### 🐳 Common Docker Compose Commands
 
+Below is a cheat sheet of useful commands for managing your microservices environment:
 
+| Task | Command |
+| --- | --- |
+| **Start environment (with build/rebuild)** | `docker compose -f docker-compose.dev.yml up --build` |
+| **Start environment (fast start, using cache)** | `docker compose -f docker-compose.dev.yml up` |
+| **Start in background (detached)** | `docker compose -f docker-compose.dev.yml up -d` |
+| **Stop environment** | `docker compose -f docker-compose.dev.yml down` |
+| **Stop and wipe database/volumes** | `docker compose -f docker-compose.dev.yml down -v` |
+| **Check container statuses** | `docker compose -f docker-compose.dev.yml ps` |
+| **View logs for all services** | `docker compose -f docker-compose.dev.yml logs -f` |
+| **View logs for a specific service** | `docker compose -f docker-compose.dev.yml logs -f <service-name>` |
+| **Restart a specific service** | `docker compose -f docker-compose.dev.yml restart <service-name>` |
+| **Run terminal inside container (Bash)** | `docker compose -f docker-compose.dev.yml exec <service-name> bash` |
+| **Run terminal inside container (Alpine/Sh)** | `docker compose -f docker-compose.dev.yml exec <service-name> sh` |
 
+#### Available Service Names:
+* `neo4j` (Graph database)
+* `llm-service` (LLM proxy & embedder)
+* `speech-service` (Groq Whisper STT)
+* `ingestion-service` (Docling parser & extraction)
+* `retrieval-service` (Hybrid index searcher)
+* `api-gateway` (Streaming Gateway orchestrator)
+* `frontend` (Next.js client)
 
+*Example: to view active ingestion logs in real-time:*
+```bash
+docker compose -f docker-compose.dev.yml logs -f ingestion-service
+```
+
+### 6.1. How to view the graph in the web UI
+
+- The **Knowledge Graph Subgraph** panel in the web UI does **not** show the entire database graph.
+- It renders only the **active reasoning subgraph** returned for the current query, meaning the chunks, entities, relationships, and modality nodes that were retrieved for that question.
+- To see a different part of the graph, ask a more specific question in the chat so the backend fetches a different subgraph.
+- Click a node in the panel to inspect its metadata and Neo4j properties in the details area.
+- If the subgraph is too dense or incomplete, use Neo4j Browser to inspect the full graph directly.
+
+**Recommended queries for the web graph panel**
+
+- `What are the main entities in this document?`
+- `Show the relationships between the key people, organizations, and topics.`
+- `Which chunks mention <entity-name>?`
+- `What image/audio metadata is linked to this topic?`
+
+### 6.2. How to view the full graph in Neo4j Browser
+
+1. Open [http://localhost:7474](http://localhost:7474)
+2. Login with:
+   - Username: `neo4j`
+   - Password: `password123`
+3. Run Cypher queries in the Neo4j Browser command bar.
+
+**Useful Cypher queries**
+
+Show a sample of the graph:
+
+```cypher
+MATCH (n)
+RETURN n
+LIMIT 100
+```
+
+Show chunks, entities, and their relationships:
+
+```cypher
+MATCH (c:Chunk)-[r]->(n)
+RETURN c, r, n
+LIMIT 150
+```
+
+Show only entity-to-entity relationships:
+
+```cypher
+MATCH (e1:Entity)-[r]->(e2:Entity)
+RETURN e1, r, e2
+LIMIT 150
+```
+
+Expand around one entity:
+
+```cypher
+MATCH p=(e:Entity {name: "your_entity_name"})-[*1..2]-(n)
+RETURN p
+LIMIT 100
+```
+
+Find chunks mentioning one entity:
+
+```cypher
+MATCH (c:Chunk)-[:MENTIONS]->(e:Entity {name: "your_entity_name"})
+RETURN c, e
+LIMIT 100
+```
+
+Show multimodal metadata nodes:
+
+```cypher
+MATCH (m:ModalityMetadata)
+RETURN m
+LIMIT 100
+```
+
+### 6.3. Practical note about graph visibility
+
+- The web UI is intended for **query-time subgraph inspection**, not full graph exploration.
+- For full exploration, filtering, hop expansion, and large-graph visualization, Neo4j Browser is the correct tool.
+- If you want the web graph to support better pan/zoom, fit-to-screen, or full-database browsing, that needs a frontend enhancement in `frontend/src/app/page.tsx`.
 
 ## 7. References
 
