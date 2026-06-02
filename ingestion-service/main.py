@@ -9,10 +9,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import httpx
 from dotenv import load_dotenv
+from pypdf import PdfReader
+from docx import Document
+import torch
 
 # RAG-Anything and LightRAG imports
 from raganything import RAGAnything, RAGAnythingConfig
 from raganything.utils import separate_content
+from raganything.parser import MineruExecutionError
 from lightrag.utils import EmbeddingFunc
 
 from neo4j_client import Neo4jClient
@@ -35,6 +39,11 @@ app.add_middleware(
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "./uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 DEFAULT_RAG_PARSER = os.getenv("RAG_PARSER", "mineru")
+MINERU_BACKEND = os.getenv(
+    "MINERU_BACKEND",
+    "hybrid-auto-engine" if torch.cuda.is_available() else "pipeline",
+)
+MINERU_METHOD = os.getenv("MINERU_METHOD", "auto")
 
 # Service URLs
 LLM_SERVICE_URL = os.getenv("LLM_SERVICE_URL", "http://llm-service:8003")
@@ -67,6 +76,24 @@ def update_ingestion_job(doc_id: str, **fields: Any) -> None:
     current = ingestion_jobs.get(doc_id, {}).copy()
     current.update(fields)
     ingestion_jobs[doc_id] = current
+
+
+def extract_text_with_basic_fallback(file_path: str, doc_type: str) -> str:
+    if doc_type == "pdf":
+        reader = PdfReader(file_path)
+        pages = [(page.extract_text() or "").strip() for page in reader.pages]
+        return "\n\n".join(page for page in pages if page).strip()
+
+    if doc_type == "docx":
+        document = Document(file_path)
+        paragraphs = [paragraph.text.strip() for paragraph in document.paragraphs]
+        return "\n".join(paragraph for paragraph in paragraphs if paragraph).strip()
+
+    if doc_type in {"txt", "md"}:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as file:
+            return file.read().strip()
+
+    raise ValueError(f"No basic fallback extractor for document type: {doc_type}")
 
 # LLM Completer wrapper for RAG-Anything library
 async def rag_llm_model_func(prompt, system_prompt=None, history_messages=[], **kwargs):
@@ -144,6 +171,13 @@ async def extract_graph_from_chunk(text: str) -> Dict[str, Any]:
 
 async def process_file_ingestion(file_path: str, filename: str, doc_type: str, doc_id: str, embedding_model: str):
     logger.info(f"RAG-Anything Ingestion starting for: {filename} ({doc_type}) using {embedding_model}")
+    logger.info(
+        "MinerU runtime configuration: parser=%s backend=%s method=%s cuda_available=%s",
+        DEFAULT_RAG_PARSER,
+        MINERU_BACKEND,
+        MINERU_METHOD,
+        torch.cuda.is_available(),
+    )
     update_ingestion_job(
         doc_id,
         status="processing",
@@ -153,6 +187,7 @@ async def process_file_ingestion(file_path: str, filename: str, doc_type: str, d
     
     text_content = ""
     modalities = []
+    used_basic_fallback = False
 
     # Embedding wrapper for RAG-Anything library dynamically configured per request
     async def rag_embed_func(texts: List[str]) -> List[List[float]]:
@@ -177,7 +212,7 @@ async def process_file_ingestion(file_path: str, filename: str, doc_type: str, d
     rag_config = RAGAnythingConfig(
         working_dir="./rag_storage",
         parser=DEFAULT_RAG_PARSER,
-        parse_method="auto",
+        parse_method=MINERU_METHOD,
         enable_image_processing=True,
         enable_table_processing=True,
         enable_equation_processing=True,
@@ -202,36 +237,52 @@ async def process_file_ingestion(file_path: str, filename: str, doc_type: str, d
         # Step 1. Processing via RAG-Anything document parser
         if doc_type in ["pdf", "docx", "txt", "md", "png", "jpg", "jpeg", "webp", "bmp"]:
             logger.info(f"Calling RAG-Anything parser for document: {filename}")
-            
-            # Use parser natively to get parsed structural items list
-            content_list, content_based_doc_id = await rag.parse_document(
-                file_path=file_path,
-                output_dir="./rag_storage/outputs",
-                parse_method="auto"
-            )
-            
-            # Separate text content from modal elements using RAG-Anything utility
-            text_content, multimodal_items = separate_content(content_list)
-            
-            # Insert to RAG-Anything's internal LightRAG storage natively
-            await rag.process_document_complete(
-                file_path=file_path,
-                output_dir="./rag_storage/outputs",
-                doc_id=doc_id
-            )
 
-            # Map multimodal items to schema ModalityMetadata
-            for item in multimodal_items:
-                modality_id = str(uuid.uuid4())
-                modality_type = item.get("type", "image")
-                caption = item.get("caption", f"Extracted {modality_type} attachment.")
-                
-                modalities.append({
-                    "id": modality_id,
-                    "type": modality_type,
-                    "caption": caption,
-                    "filePath": item.get("filePath") or file_path
-                })
+            try:
+                content_list, content_based_doc_id = await rag.parse_document(
+                    file_path=file_path,
+                    output_dir="./rag_storage/outputs",
+                    parse_method=MINERU_METHOD,
+                    backend=MINERU_BACKEND,
+                )
+
+                text_content, multimodal_items = separate_content(content_list)
+
+                await rag.process_document_complete(
+                    file_path=file_path,
+                    output_dir="./rag_storage/outputs",
+                    doc_id=doc_id,
+                    parse_method=MINERU_METHOD,
+                    backend=MINERU_BACKEND,
+                )
+
+                for item in multimodal_items:
+                    modality_id = str(uuid.uuid4())
+                    modality_type = item.get("type", "image")
+                    caption = item.get("caption", f"Extracted {modality_type} attachment.")
+
+                    modalities.append({
+                        "id": modality_id,
+                        "type": modality_type,
+                        "caption": caption,
+                        "filePath": item.get("filePath") or file_path
+                    })
+            except MineruExecutionError as mineru_error:
+                if doc_type not in {"pdf", "docx", "txt", "md"}:
+                    raise
+
+                logger.warning(
+                    "MinerU failed for %s; falling back to basic text extraction. Error: %s",
+                    filename,
+                    mineru_error,
+                )
+                used_basic_fallback = True
+                update_ingestion_job(
+                    doc_id,
+                    stage="fallback",
+                    message="MinerU failed. Falling back to basic text extraction."
+                )
+                text_content = extract_text_with_basic_fallback(file_path, doc_type)
         
         # Step 2. Handle audio/video files (delegated to speech service + transcripts parsing)
         elif doc_type in ["mp3", "wav", "m4a", "mp4", "mpeg", "avi", "mov"]:
@@ -256,6 +307,9 @@ async def process_file_ingestion(file_path: str, filename: str, doc_type: str, d
         # Final check for extracted text
         if not text_content.strip():
             text_content = f"Parsed document content of {filename}."
+
+        if used_basic_fallback:
+            logger.info("Continuing ingestion for %s with fallback-extracted text only.", filename)
 
         # Step 3. Chunking & Mapping the parsed outputs to Neo4j Graph
         update_ingestion_job(
