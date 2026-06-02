@@ -32,6 +32,14 @@ Welcome to the **Multimodal GraphRAG Chatbot** system - a platform for building 
 
 The project is designed with a modern **Microservices** architecture, combining the graph and vector storage power of **Neo4j**, multimodal extraction capabilities from **RAG-Anything**, intelligent LLM orchestration through **Gemini API** and **OpenRouter**, and ultra-fast speech-to-text conversion from **Groq Whisper**.
 
+<div align="center">
+
+<img src="image/pipeline.png" alt="GraphRAG pipeline diagram" width="900" />
+
+<p><i>End-to-end GraphRAG pipeline overview.</i></p>
+
+</div>
+
 ---
 
 ## 1. Overall System Architecture
@@ -316,6 +324,26 @@ LIMIT 100
 - The web UI is intended for **query-time subgraph inspection**, not full graph exploration.
 - For full exploration, filtering, hop expansion, and large-graph visualization, Neo4j Browser is the correct tool.
 - If you want the web graph to support better pan/zoom, fit-to-screen, or full-database browsing, that needs a frontend enhancement in `frontend/src/app/page.tsx`.
+
+---
+
+## 📸 System Snapshots
+
+<div align="center">
+
+<img src="image/neo4j_browser.png" alt="Neo4j Browser graph view" width="900" />
+
+<p><i>Neo4j Browser graph exploration.</i></p>
+
+</div>
+
+<div align="center">
+
+<img src="image/docker_container.png" alt="Docker containers running services" width="900" />
+
+<p><i>Docker containers for all microservices.</i></p>
+
+</div>
 
 ## 7. References
 
