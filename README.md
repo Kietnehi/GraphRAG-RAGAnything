@@ -21,9 +21,9 @@
 </p>
 
 <p>
-  🧠 <a href="#1-kiến-trúc-tổng-thể-overall-system-architecture">Architecture</a> •
-  🔄 <a href="#3-luồng-xử-lý-graphrag-graphrag-pipeline-flow">Pipeline</a> •
-  🚀 <a href="#-hướng-dẫn-chạy-project-run-instructions">Run Guide</a>
+  🧠 <a href="#1-overall-system-architecture">Architecture</a> •
+  🔄 <a href="#3-graphrag-pipeline-flow">Pipeline</a> •
+  🚀 <a href="#6-run-instructions">Run Guide</a>
 </p>
 
 </div>
@@ -205,9 +205,9 @@ Audio and video files are forwarded to the Speech Service. It uses the `groq` SD
 
 
 
-## 7. Tài Liệu Tham Khảo
+## 7. References
 
-| Hạng mục | Liên kết |
+| Item | Link |
 | --- | --- |
 | RAG-Anything (GitHub) | https://github.com/HKUDS/RAG-Anything |
 | Neo4j Docker Guide | https://neo4j.com/docs/operations-manual/current/docker/introduction/ |
